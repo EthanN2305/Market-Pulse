@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { MarketData } from "./types";
+import type { LookupResult, MarketData } from "./types";
 import IndexCard from "./components/IndexCard";
 import StockCard from "./components/StockCard";
 
@@ -14,6 +14,10 @@ export default function App() {
   const [offline, setOffline] = useState(false);
   const [lastSync, setLastSync] = useState<Date | null>(null);
   const [query, setQuery] = useState("");
+  const [lookupQuery, setLookupQuery] = useState("");
+  const [lookupResult, setLookupResult] = useState<LookupResult | null>(null);
+  const [lookupState, setLookupState] = useState<FetchState>("idle");
+  const [lookupError, setLookupError] = useState<string | null>(null);
 
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [countdown, setCountdown] = useState(REFRESH_SECONDS);
@@ -53,6 +57,30 @@ export default function App() {
       setCountdown(REFRESH_SECONDS);
     }
   }, []);
+
+  const lookup = useCallback(async () => {
+    const rawQuery = lookupQuery.trim();
+    if (!rawQuery) return;
+
+    setLookupState("loading");
+    setLookupError(null);
+    try {
+      const res = await fetch(`/api/lookup?query=${encodeURIComponent(rawQuery)}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const payload = await res.json().catch(() => null);
+        throw new Error(payload?.error ?? `HTTP ${res.status}`);
+      }
+      const payload = (await res.json()) as LookupResult;
+      setLookupResult(payload);
+    } catch (err: any) {
+      setLookupResult(null);
+      setLookupError(err?.message ?? "Lookup failed.");
+    } finally {
+      setLookupState("idle");
+    }
+  }, [lookupQuery]);
 
   // ----- Initial fetch -----------------------------------------------------
   useEffect(() => {
@@ -228,6 +256,99 @@ export default function App() {
             </p>
           )}
         </header>
+
+        <section className="mb-8 rounded-2xl border border-slate-800/80 bg-slate-900/40 p-5">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-widest text-emerald-400/70">
+                Lookup
+              </p>
+              <h2 className="text-lg font-bold tracking-tight text-slate-100">
+                Review a specific ticker or company
+              </h2>
+            </div>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+              <div className="relative w-full min-w-[220px] sm:w-72">
+                <input
+                  type="text"
+                  value={lookupQuery}
+                  onChange={(e) => {
+                    setLookupQuery(e.target.value);
+                    setLookupError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void lookup();
+                    }
+                  }}
+                  placeholder="AAPL or Apple Inc."
+                  className="w-full rounded-lg border border-slate-800 bg-slate-950/80 py-2 pl-3 pr-3 text-sm text-slate-200 placeholder:text-slate-500 outline-none transition-colors focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20"
+                />
+              </div>
+              <button
+                onClick={() => void lookup()}
+                disabled={!lookupQuery.trim() || lookupState === "loading"}
+                className="inline-flex items-center justify-center rounded-lg bg-emerald-500/90 px-4 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {lookupState === "loading" ? "Looking up" : "Lookup"}
+              </button>
+            </div>
+          </div>
+
+          {lookupError && (
+            <p className="mt-4 text-sm text-rose-300">{lookupError}</p>
+          )}
+
+          {lookupResult && (
+            <div className="mt-6 rounded-2xl border border-slate-800 bg-slate-950/70 p-5">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-semibold text-slate-200">
+                    {lookupResult.companyName} — {lookupResult.ticker}
+                  </p>
+                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">
+                    {lookupResult.sourceNote}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-slate-900/90 px-3 py-2 text-right text-sm text-slate-300">
+                  <div className="font-semibold text-slate-100">
+                    ${lookupResult.currentPrice.toFixed(2)}
+                  </div>
+                  <div className="text-slate-400">
+                    {lookupResult.change >= 0 ? "+" : ""}
+                    {lookupResult.change.toFixed(2)} ({lookupResult.changePercent.toFixed(2)}%)
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 grid gap-4 sm:grid-cols-3">
+                <div className="rounded-2xl bg-slate-900/80 px-4 py-3 text-sm text-slate-300">
+                  <div className="text-[11px] uppercase tracking-[0.22em] text-slate-500">Recommendation</div>
+                  <div className="mt-2 font-semibold text-slate-100">{lookupResult.recommendation}</div>
+                </div>
+                <div className="rounded-2xl bg-slate-900/80 px-4 py-3 text-sm text-slate-300">
+                  <div className="text-[11px] uppercase tracking-[0.22em] text-slate-500">P/E</div>
+                  <div className="mt-2 font-semibold text-slate-100">
+                    {lookupResult.metrics.peRatio ?? "N/A"}
+                  </div>
+                </div>
+                <div className="rounded-2xl bg-slate-900/80 px-4 py-3 text-sm text-slate-300">
+                  <div className="text-[11px] uppercase tracking-[0.22em] text-slate-500">Market Cap</div>
+                  <div className="mt-2 font-semibold text-slate-100">
+                    {lookupResult.metrics.marketCap
+                      ? `$${(lookupResult.metrics.marketCap / 1_000_000_000).toFixed(1)}B`
+                      : "N/A"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-2xl bg-slate-900/80 p-4 text-sm leading-6 text-slate-200">
+                {lookupResult.review}
+              </div>
+            </div>
+          )}
+        </section>
 
         {/* Empty / first-load skeleton */}
         {!data && (

@@ -15,6 +15,7 @@
  *       prod  ->  node dist/server.cjs     (after `vite build` + esbuild)
  */
 
+import "dotenv/config";
 import express, { type Request, type Response } from "express";
 import path from "node:path";
 import { createServer as createHttpServer } from "node:http";
@@ -22,6 +23,7 @@ import { createServer as createHttpServer } from "node:http";
 import YahooFinance from "yahoo-finance2";
 
 import type {
+  LookupResult,
   MarketData,
   MarketIndex,
   NewsArticle,
@@ -216,6 +218,189 @@ function parsePicksFromText(text: string): ScreenPick[] | null {
   } catch {
     return null;
   }
+}
+
+/** Parse the first JSON object from an AI response text. */
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  if (!text) return null;
+  let cleaned = text.trim().replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+async function resolveTickerQuery(
+  query: string,
+): Promise<{ symbol: string; companyName: string } | null> {
+  const normalized = query.trim();
+  if (!normalized) return null;
+
+  const symbolCandidate = normalized.toUpperCase();
+  try {
+    const directQuote: any = await yahooFinance.quote(symbolCandidate);
+    if (directQuote?.symbol) {
+      return {
+        symbol: String(directQuote.symbol),
+        companyName: String(
+          directQuote.shortName ?? directQuote.longName ?? symbolCandidate,
+        ),
+      };
+    }
+  } catch {
+    /* continue to search fallback */
+  }
+
+  try {
+    const searchResponse: any = await yahooFinance.search(normalized);
+    const first = Array.isArray(searchResponse?.quotes)
+      ? searchResponse.quotes[0]
+      : null;
+    if (first?.symbol) {
+      return {
+        symbol: String(first.symbol),
+        companyName: String(first.shortname ?? first.longname ?? normalized),
+      };
+    }
+  } catch {
+    /* ignore search failures */
+  }
+
+  return null;
+}
+
+async function fetchCompanyProfile(
+  symbol: string,
+): Promise<{ longBusinessSummary?: string } | null> {
+  try {
+    const summary: any = await yahooFinance.quoteSummary(symbol, {
+      modules: ["assetProfile"],
+    });
+    return {
+      longBusinessSummary: String(
+        summary?.assetProfile?.longBusinessSummary ?? "",
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function reviewWithGemini(
+  ticker: string,
+  companyName: string,
+  context: {
+    changePercent: number | null;
+    peRatio: number | null;
+    marketCap: number | null;
+    summary: string;
+  },
+): Promise<{ recommendation: string; review: string } | null> {
+  try {
+    const genai: any = await import("@google/genai");
+    const GoogleGenAI = genai.GoogleGenAI ?? genai.default?.GoogleGenAI;
+    if (!GoogleGenAI) throw new Error("@google/genai: GoogleGenAI export not found");
+
+    const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+    const prompt = [
+      `You are a professional equity analyst.`,
+      `Provide a concise recommendation for ${companyName} (${ticker}).`,
+      `Use the following data points:`,
+      `- trailing P/E: ${context.peRatio ?? "unknown"}`,
+      `- recent price movement: ${context.changePercent ?? "unknown"}%`,`- market cap: ${context.marketCap ?? "unknown"}`,
+      context.summary
+        ? `- business summary: ${context.summary}`
+        : `- business summary: not available`,
+      `Return valid JSON only with keys "recommendation" and "review".`,
+      `The recommendation should be one short phrase like BUY, HOLD, or WATCH.`,
+      `The review should be one or two concise sentences and should not include any text outside of the JSON object.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const response: any = await ai.models.generateContent({
+      model: "gemini-3.5-flash",
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+        temperature: 0.35,
+      },
+    });
+
+    const text: string =
+      response?.text ??
+      response?.response?.text?.() ??
+      response?.candidates?.[0]?.content?.parts?.map((p: any) => p.text).join("") ??
+      "";
+
+    const parsed = parseJsonObject(text);
+    if (
+      parsed &&
+      typeof parsed.recommendation === "string" &&
+      typeof parsed.review === "string"
+    ) {
+      return {
+        recommendation: parsed.recommendation.trim(),
+        review: parsed.review.trim(),
+      };
+    }
+  } catch {
+    /* fallback below */
+  }
+
+  return null;
+}
+
+function deterministicLookupReview(
+  ticker: string,
+  companyName: string,
+  changePercent: number | null,
+  peRatio: number | null,
+  marketCap: number | null,
+  summary: string,
+): { recommendation: string; review: string } {
+  const tickerLabel = `${companyName} (${ticker})`;
+  const valuation = peRatio != null
+    ? peRatio <= 15
+      ? "attractive valuation"
+      : peRatio <= 25
+      ? "reasonable valuation"
+      : "premium valuation"
+    : "valuation data unavailable";
+  const momentum = changePercent != null
+    ? changePercent >= 2
+      ? "strong upside momentum"
+      : changePercent <= -2
+      ? "recent downside pressure"
+      : "stable price action"
+    : "no recent price signal";
+  const capPhrase = marketCap != null
+    ? marketCap >= 200_000_000_000
+      ? "large-cap business"
+      : marketCap >= 10_000_000_000
+      ? "mid/large-cap company"
+      : marketCap >= 2_000_000_000
+      ? "mid-cap business"
+      : "smaller-cap issuer"
+    : "company size unavailable";
+  const summarySentence = summary
+    ? ` ${summary.split(".")[0].trim()}.`
+    : "";
+
+  const recommendation = changePercent != null
+    ? changePercent >= 2
+      ? "BUY"
+      : changePercent <= -2
+      ? "WATCH"
+      : "HOLD"
+    : "HOLD";
+
+  const review = `${tickerLabel} is a ${capPhrase} with ${valuation} and ${momentum}.${summarySentence}`;
+  return { recommendation, review };
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +618,94 @@ async function createServer() {
     } catch (err: any) {
       console.error("[/api/market-data] fatal:", err?.message ?? err);
       res.status(500).json({ error: "Failed to assemble market data." });
+    }
+  });
+
+  app.get("/api/lookup", async (req: Request, res: Response) => {
+    const query = String(req.query.query ?? "").trim();
+    if (!query) {
+      return res.status(400).json({ error: "Missing query parameter." });
+    }
+
+    try {
+      const resolved = await resolveTickerQuery(query);
+      if (!resolved) {
+        return res.status(404).json({ error: "Ticker/company not found." });
+      }
+
+      const symbol = resolved.symbol;
+      const companyName = resolved.companyName;
+      const quote: any = await yahooFinance.quote(symbol);
+      const profile = (await fetchCompanyProfile(symbol)) ?? { longBusinessSummary: "" };
+
+      const currentPrice = Number(
+        quote.regularMarketPrice ?? quote.postMarketPrice ?? quote.preMarketPrice ?? 0,
+      );
+      const change = Number(quote.regularMarketChange ?? 0);
+      const changePercent = Number(quote.regularMarketChangePercent ?? 0);
+      const metrics: StockMetrics = {
+        marketCap: quote.marketCap ?? null,
+        peRatio: quote.trailingPE ?? null,
+        volume: quote.regularMarketVolume ?? null,
+        fiftyTwoWeekHigh: quote.fiftyTwoWeekHigh ?? null,
+        fiftyTwoWeekLow: quote.fiftyTwoWeekLow ?? null,
+      };
+
+      let recommendation = "HOLD";
+      let review = "Review unavailable.";
+      let sourceNote = "Deterministic lookup review (Gemini not configured).";
+
+      if (GEMINI_API_KEY) {
+        const aiReview = await reviewWithGemini(symbol, companyName, {
+          changePercent: Number.isFinite(changePercent) ? changePercent : null,
+          peRatio: Number.isFinite(metrics.peRatio ?? NaN)
+            ? metrics.peRatio
+            : null,
+          marketCap: Number.isFinite(metrics.marketCap ?? NaN)
+            ? metrics.marketCap
+            : null,
+          summary: profile.longBusinessSummary ?? "",
+        });
+        if (aiReview) {
+          recommendation = aiReview.recommendation;
+          review = aiReview.review;
+          sourceNote = "Live Gemini review.";
+        }
+      }
+
+      if (!review || review === "Review unavailable.") {
+        const fallback = deterministicLookupReview(
+          symbol,
+          companyName,
+          Number.isFinite(changePercent) ? changePercent : null,
+          Number.isFinite(metrics.peRatio ?? NaN) ? metrics.peRatio : null,
+          Number.isFinite(metrics.marketCap ?? NaN) ? metrics.marketCap : null,
+          profile.longBusinessSummary ?? "",
+        );
+        recommendation = fallback.recommendation;
+        review = fallback.review;
+        if (GEMINI_API_KEY && sourceNote !== "Live Gemini review.") {
+          sourceNote = "Gemini review unavailable — using deterministic fallback.";
+        }
+      }
+
+      const result: LookupResult = {
+        ticker: symbol,
+        companyName,
+        currentPrice: round(currentPrice, 2),
+        change: round(change, 2),
+        changePercent: round(changePercent, 2),
+        recommendation,
+        review,
+        metrics,
+        sourceNote,
+      };
+
+      res.setHeader("Cache-Control", "no-store");
+      res.json(result);
+    } catch (err: any) {
+      console.error("[/api/lookup] fatal:", err?.message ?? err);
+      res.status(500).json({ error: "Lookup failed." });
     }
   });
 

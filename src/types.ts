@@ -76,6 +76,19 @@ export interface MarketData {
   stocks: Stock[];
 }
 
+/** Lookup result returned by GET /api/lookup. */
+export interface LookupResult {
+  ticker: string;
+  companyName: string;
+  currentPrice: number;
+  change: number;
+  changePercent: number;
+  recommendation: string;
+  review: string;
+  metrics: StockMetrics;
+  sourceNote: string;
+}
+
 /** The minimal AI screening result before pricing enrichment. */
 export interface ScreenPick {
   ticker: string;
